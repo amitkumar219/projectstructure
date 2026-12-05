@@ -1,0 +1,72 @@
+﻿{
+    "Database":  "oat_sehd01_qa",
+    "Server":  "msdwvd-oatata01\\DEVE16I1",
+    "SehdTables":  {
+
+                   },
+    "ImportDetailColumns":  [
+                                {
+                                    "ColumnName":  "DetailId",
+                                    "DataType":  "int",
+                                    "IsNullable":  false
+                                },
+                                {
+                                    "ColumnName":  "LogId",
+                                    "DataType":  "int",
+                                    "IsNullable":  false
+                                },
+                                {
+                                    "ColumnName":  "RefRow",
+                                    "DataType":  "int",
+                                    "IsNullable":  false
+                                },
+                                {
+                                    "ColumnName":  "CaseNumber",
+                                    "DataType":  "nvarchar",
+                                    "IsNullable":  true
+                                },
+                                {
+                                    "ColumnName":  "StudentLastName",
+                                    "DataType":  "nvarchar",
+                                    "IsNullable":  true
+                                },
+                                {
+                                    "ColumnName":  "Status",
+                                    "DataType":  "nvarchar",
+                                    "IsNullable":  false
+                                },
+                                {
+                                    "ColumnName":  "Message",
+                                    "DataType":  "nvarchar",
+                                    "IsNullable":  true
+                                },
+                                {
+                                    "ColumnName":  "CreatedCaseId",
+                                    "DataType":  "int",
+                                    "IsNullable":  true
+                                },
+                                {
+                                    "ColumnName":  "DetailedChanges",
+                                    "DataType":  "nvarchar",
+                                    "IsNullable":  true
+                                }
+                            ],
+    "EventType15":  [
+                        {
+                            "CevtTypeId":  15,
+                            "ShortDesc":  "CASEIMPUPD",
+                            "Description":  "Case Updated By Case Import",
+                            "Active":  true
+                        }
+                    ],
+    "Procedures":  [
+                       "dbo.sp_purge_transaction_data",
+                       "dbo.USP_SEHD_Dashboard_ComplianceOverdue",
+                       "dbo.USP_SEHD_Dashboard_DecisionDue",
+                       "dbo.USP_SEHD_Dashboard_Tasks",
+                       "dbo.USP_SEHD_Dashboard_UpcomingConferences",
+                       "dbo.USP_SEHD_Dashboard_UpcomingHearings",
+                       "dbo.USP_SEHD_Dashboard_UpcomingResolutionNoPHC",
+                       "dbo.usp_sehd_fld_data"
+                   ]
+}

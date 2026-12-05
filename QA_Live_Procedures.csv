@@ -1,0 +1,486 @@
+﻿"SchemaName","ProcedureName","Definition"
+"dbo","sp_purge_transaction_data","-- =============================================
+-- Author:		Vignesh 
+-- =============================================
+--EXEC [dbo].[sp_purge_transaction_data] 
+CREATE PROCEDURE  [dbo].[sp_purge_transaction_data] 
+AS
+BEGIN 
+	SET NOCOUNT ON;
+	Truncate table SEHD_ACTIVITY_LOG 
+	Truncate table SEHD_CASE_EVENT
+	Truncate table SEHD_CASE_EXTENSION
+	Truncate table SEHD_CASE_NOTE
+	Truncate table SEHD_CASE_SCHEDULE
+	Truncate table SEHD_CASE_SCHOOL_YEAR
+	Truncate table SEHD_CASE_SETTLEMENT_SCHEDULE  
+	Truncate table SEHD_EMAIL_NOTIFICATIONS_AUDIT
+	Truncate table SEHD_ERROR_LOG
+	Truncate table SEHD_LETTER_PRINTING_BLOB
+	delete from SEHD_LETTER_PRINTING DBCC CHECKIDENT ('dbo.SEHD_LETTER_PRINTING', RESEED, 0)
+	delete from SEHD_LETTER DBCC CHECKIDENT ('dbo.SEHD_LETTER', RESEED, 0)
+	Truncate table SEHD_NOTICE_FIELD_DATA  
+	delete from SEHD_CASE   DBCC CHECKIDENT ('dbo.SEHD_CASE', RESEED, 0) 
+
+END
+"
+"dbo","USP_SEHD_Dashboard_ComplianceOverdue","
+-------------------------------------------------------------------------------
+-- Card 3: Compliance Overdue (next 14 days, no lower bound - see quirk 3)
+-- Ports: OathDAL.ComplianceOverdue14Days()
+-- Also consumed by: ReportController.ReportComplianceOverDue14Days()
+-------------------------------------------------------------------------------
+CREATE   PROCEDURE [dbo].[USP_SEHD_Dashboard_ComplianceOverdue]
+    @UserId         INT,
+    @RoleTypeId     INT,
+    @IhoId          INT = NULL,
+    @IsSystemAdmin  BIT = 0
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    DECLARE @Today DATE = CAST(GETDATE() AS DATE);
+    DECLARE @Next14Days DATE = DATEADD(DAY, 14, @Today);
+
+    ;WITH HearingDates AS (
+        SELECT CS_CASE_ID AS CaseId, MAX(CS_SCHEDULE_DATE) AS HearingDate
+        FROM dbo.SEHD_CASE_SCHEDULE WHERE CS_SCHEDULE_TYPE_ID = 10 AND CS_IS_ACTIVE = 1
+        GROUP BY CS_CASE_ID
+    ),
+    PhcDates AS (
+        SELECT CS_CASE_ID AS CaseId, MAX(CS_SCHEDULE_DATE) AS PhcDate
+        FROM dbo.SEHD_CASE_SCHEDULE WHERE CS_SCHEDULE_TYPE_ID = 9 AND CS_IS_ACTIVE = 1
+        GROUP BY CS_CASE_ID
+    )
+    SELECT
+        cs.C_IHO_ID AS IhoId,
+        cs.C_LAST_NAME + ', ' + cs.C_FIRST_NAME AS FullName,
+        cs.C_CASE_NUMBER AS CaseNumber,
+        cs.C_COMPLIANCE_DATE AS ComplianceDate,
+        cs.C_LAST_NAME AS LastName,
+        cs.C_FIRST_NAME AS FirstName,
+        CASE WHEN cs.C_DOE_ATTORNEY IS NULL OR cs.C_DOE_ATTORNEY = '' THEN 'NA' ELSE cs.C_DOE_ATTORNEY END AS DOE_Attorney,
+        CASE WHEN cs.ParentsCounsel IS NULL OR cs.ParentsCounsel = '' THEN 'NA' ELSE cs.ParentsCounsel END AS ParentCouncel,
+        CASE WHEN cs.ParentsCounselFirm IS NULL OR cs.ParentsCounselFirm = '' THEN 'NA' ELSE cs.ParentsCounselFirm END AS ParentCouncelFirm,
+        p.PhcDate AS PHC_Date,
+        h.HearingDate AS Hearing_Date,
+        DATEDIFF(DAY, @Today, cs.C_COMPLIANCE_DATE) AS DaysToCompliance,
+        CASE WHEN cs.C_COMPLIANCE_DATE < @Today THEN 'Lapsed' ELSE 'DueWithin14Days' END AS ComplianceStatus,
+        CASE WHEN cs.C_COMPLIANCE_DATE < @Today THEN 'Red' ELSE 'Yellow' END AS ComplianceColor
+        -- NOTE: Resolution_Compliance_Date intentionally NOT returned - see quirk (2) above.
+    FROM dbo.SEHD_CASE cs
+    LEFT JOIN HearingDates h ON h.CaseId = cs.CaseID
+    LEFT JOIN PhcDates p ON p.CaseId = cs.CaseID
+    WHERE cs.C_ISDELETED = 0
+      AND cs.C_STATUS_ID = 'No'
+      AND cs.C_COMPLIANCE_DATE IS NOT NULL
+      AND CAST(cs.C_COMPLIANCE_DATE AS DATE) <= @Next14Days
+      AND (@RoleTypeId <> 2 OR cs.C_IHO_ID = @UserId)
+      AND (@RoleTypeId <> 3 OR EXISTS (SELECT 1 FROM dbo.SEHD_CASE_ACCESS_PERMISSION cap WHERE cap.CAP_USER_ID = @UserId AND cap.CAP_IS_ACTIVE = 1 AND cap.CAP_ENTITY_ID = cs.CaseID))
+      AND (@RoleTypeId <> 4 OR EXISTS (SELECT 1 FROM dbo.SEHD_CASE_ACCESS_PERMISSION cap WHERE cap.CAP_USER_ID = @UserId AND cap.CAP_IS_ACTIVE = 1 AND cap.CAP_ENTITY_TYPE = 2 AND cap.CAP_ENTITY_ID = cs.C_RESP_DIST_ID))
+      AND (@IhoId IS NULL OR @IhoId <= 0 OR cs.C_IHO_ID = @IhoId)
+    ORDER BY cs.C_COMPLIANCE_DATE ASC, cs.C_CASE_NUMBER ASC;
+END
+"
+"dbo","USP_SEHD_Dashboard_DecisionDue","
+-------------------------------------------------------------------------------
+-- Card 5: Decision Due
+-- Ports: OathDAL.ListCaseDecisionDue()
+-- Also consumed by: ReportController.ReportDecisionDue()
+-------------------------------------------------------------------------------
+CREATE   PROCEDURE [dbo].[USP_SEHD_Dashboard_DecisionDue]
+    @UserId         INT,
+    @RoleTypeId     INT,
+    @IhoId          INT = NULL,
+    @IsSystemAdmin  BIT = 0
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    DECLARE @Today DATE = CAST(GETDATE() AS DATE);
+
+    ;WITH HearingDates AS (
+        SELECT CS_CASE_ID AS CaseId, MAX(CS_SCHEDULE_DATE) AS HearingDate
+        FROM dbo.SEHD_CASE_SCHEDULE WHERE CS_SCHEDULE_TYPE_ID = 10 AND CS_IS_ACTIVE = 1
+        GROUP BY CS_CASE_ID
+    ),
+    PastHearing AS (
+        SELECT DISTINCT CS_CASE_ID AS CaseId
+        FROM dbo.SEHD_CASE_SCHEDULE
+        WHERE CS_SCHEDULE_TYPE_ID = 10
+          AND (CS_IS_ACTIVE IS NULL OR CS_IS_ACTIVE = 1)
+          AND (CS_IS_ADJOURNED IS NULL OR CS_IS_ADJOURNED = 0)
+          AND CS_SCHEDULE_DATE < @Today
+    ),
+    FutureEvents AS (
+        SELECT DISTINCT CS_CASE_ID AS CaseId
+        FROM dbo.SEHD_CASE_SCHEDULE
+        WHERE (CS_IS_ACTIVE IS NULL OR CS_IS_ACTIVE = 1)
+          AND CS_SCHEDULE_DATE >= @Today
+    )
+    SELECT
+        cs.CaseID AS CaseId,
+        cs.C_IHO_ID AS IhoId,
+        cs.C_CASE_NUMBER AS CaseNumber,
+        cs.C_COMPLIANCE_DATE AS ComplianceDate,
+        cs.C_LAST_NAME + ', ' + cs.C_FIRST_NAME AS FullName,
+        cs.C_LAST_NAME AS LastName,
+        cs.C_FIRST_NAME AS FirstName,
+        CASE WHEN cs.ParentsCounsel IS NULL OR cs.ParentsCounsel = '' THEN 'NA' ELSE cs.ParentsCounsel END AS ParentCouncel,
+        CASE WHEN cs.ParentsCounselFirm IS NULL OR cs.ParentsCounselFirm = '' THEN 'NA' ELSE cs.ParentsCounselFirm END AS ParentCouncelFirm,
+        h.HearingDate AS Hearing_Date,
+        cs.C_RECORD_CLOSE_DATE AS Record_Close_Date,
+        cs.C_FOFD_Date AS FOFD_Date,
+        cs.C_STATUS_ID AS flexCaseClosedChecked
+    FROM dbo.SEHD_CASE cs
+    INNER JOIN PastHearing ph ON ph.CaseId = cs.CaseID
+    LEFT JOIN FutureEvents fe ON fe.CaseId = cs.CaseID
+    LEFT JOIN HearingDates h ON h.CaseId = cs.CaseID
+    WHERE fe.CaseId IS NULL
+      AND cs.C_ISDELETED = 0
+      AND cs.C_STATUS_ID = 'No'
+      AND (@RoleTypeId <> 2 OR cs.C_IHO_ID = @UserId)
+      AND (@RoleTypeId <> 3 OR EXISTS (SELECT 1 FROM dbo.SEHD_CASE_ACCESS_PERMISSION cap WHERE cap.CAP_USER_ID = @UserId AND cap.CAP_IS_ACTIVE = 1 AND cap.CAP_ENTITY_ID = cs.CaseID))
+      AND (@RoleTypeId <> 4 OR EXISTS (SELECT 1 FROM dbo.SEHD_CASE_ACCESS_PERMISSION cap WHERE cap.CAP_USER_ID = @UserId AND cap.CAP_IS_ACTIVE = 1 AND cap.CAP_ENTITY_TYPE = 2 AND cap.CAP_ENTITY_ID = cs.C_RESP_DIST_ID))
+      AND (@IhoId IS NULL OR @IhoId <= 0 OR cs.C_IHO_ID = @IhoId)
+    ORDER BY cs.C_COMPLIANCE_DATE ASC;
+END
+"
+"dbo","USP_SEHD_Dashboard_Tasks","
+-------------------------------------------------------------------------------
+-- Card 6: Tasks
+-- Ports: OathDAL.ForTasks()
+-------------------------------------------------------------------------------
+CREATE   PROCEDURE [dbo].[USP_SEHD_Dashboard_Tasks]
+    @UserId         INT,
+    @RoleTypeId     INT,
+    @IhoId          INT = NULL,
+    @IsSystemAdmin  BIT = 0
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    SELECT
+        cs.CaseID AS CaseId,
+        cs.C_IHO_ID AS IhoId,
+        cs.C_CASE_NUMBER AS CaseNumber,
+        cs.C_COMPLIANCE_DATE AS ComplianceDate,
+        CASE WHEN cs.C_LAST_NAME IS NULL OR cs.C_LAST_NAME = '' THEN 'NA' ELSE cs.C_LAST_NAME END AS LastName,
+        CASE WHEN cs.C_FIRST_NAME IS NULL OR cs.C_FIRST_NAME = '' THEN 'NA' ELSE cs.C_FIRST_NAME END AS FirstName,
+        cs.C_TASKS_TO_COMPLETE AS Task,
+        CASE WHEN cs.ParentsCounsel IS NULL OR cs.ParentsCounsel = '' THEN 'NA' ELSE cs.ParentsCounsel END AS ParentCouncel,
+        CASE WHEN cs.ParentsCounselFirm IS NULL OR cs.ParentsCounselFirm = '' THEN 'NA' ELSE cs.ParentsCounselFirm END AS ParentCouncelFirm,
+        CASE WHEN cs.C_DOE_ATTORNEY IS NULL OR cs.C_DOE_ATTORNEY = '' THEN 'NA' ELSE cs.C_DOE_ATTORNEY END AS DOE_Attorney
+    FROM dbo.SEHD_CASE cs
+    WHERE cs.C_ISDELETED = 0
+      AND cs.C_STATUS_ID = 'No'
+      AND cs.C_TASKS_TO_COMPLETE IS NOT NULL
+      AND LTRIM(RTRIM(cs.C_TASKS_TO_COMPLETE)) <> ''
+      AND cs.C_TASKS_TO_COMPLETE <> 'NA'
+      AND (@RoleTypeId <> 2 OR cs.C_IHO_ID = @UserId)
+      AND (@RoleTypeId <> 3 OR EXISTS (SELECT 1 FROM dbo.SEHD_CASE_ACCESS_PERMISSION cap WHERE cap.CAP_USER_ID = @UserId AND cap.CAP_IS_ACTIVE = 1 AND cap.CAP_ENTITY_ID = cs.CaseID))
+      AND (@RoleTypeId <> 4 OR EXISTS (SELECT 1 FROM dbo.SEHD_CASE_ACCESS_PERMISSION cap WHERE cap.CAP_USER_ID = @UserId AND cap.CAP_IS_ACTIVE = 1 AND cap.CAP_ENTITY_TYPE = 2 AND cap.CAP_ENTITY_ID = cs.C_RESP_DIST_ID))
+      AND (@IhoId IS NULL OR @IhoId <= 0 OR cs.C_IHO_ID = @IhoId);
+END
+"
+"dbo","USP_SEHD_Dashboard_UpcomingConferences","
+-------------------------------------------------------------------------------
+-- Card 2: Upcoming Conferences / PHC (next 7 days)
+-- Ports: OathDAL.UpcomingPHC()
+-- Also consumed by: ReportController.ReportUpcomingPrehearingConferences()
+-------------------------------------------------------------------------------
+CREATE   PROCEDURE [dbo].[USP_SEHD_Dashboard_UpcomingConferences]
+    @UserId         INT,
+    @RoleTypeId     INT,
+    @IhoId          INT = NULL,
+    @IsSystemAdmin  BIT = 0
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    DECLARE @StartDate DATE = CAST(GETDATE() AS DATE);
+    DECLARE @EndExclusive DATE = DATEADD(DAY, 8, @StartDate); -- today + 7 days inclusive
+
+    ;WITH PhcDates AS (
+        SELECT CS_CASE_ID AS CaseId, MAX(CS_SCHEDULE_DATE) AS PhcDate
+        FROM dbo.SEHD_CASE_SCHEDULE
+        WHERE CS_SCHEDULE_TYPE_ID = 9 AND CS_IS_ACTIVE = 1
+        GROUP BY CS_CASE_ID
+    )
+    SELECT
+        cs.CaseID             AS CaseId,
+        cs.C_IHO_ID            AS IhoId,
+        cs.C_CASE_NUMBER       AS CaseNumber,
+        cs.C_COMPLIANCE_DATE   AS ComplianceDate,
+        CASE WHEN cs.C_LAST_NAME IS NULL OR cs.C_LAST_NAME = '' THEN 'NA' ELSE cs.C_LAST_NAME END   AS LastName,
+        CASE WHEN cs.C_FIRST_NAME IS NULL OR cs.C_FIRST_NAME = '' THEN 'NA' ELSE cs.C_FIRST_NAME END AS FirstName,
+        p.PhcDate              AS PHC_Date,
+        CASE WHEN cs.ParentsCounsel IS NULL OR cs.ParentsCounsel = '' THEN 'NA' ELSE cs.ParentsCounsel END AS ParentCouncel,
+        CASE WHEN cs.ParentsCounselFirm IS NULL OR cs.ParentsCounselFirm = '' THEN 'NA' ELSE cs.ParentsCounselFirm END AS ParentCouncelFirm
+    FROM dbo.SEHD_CASE cs
+    INNER JOIN PhcDates p ON p.CaseId = cs.CaseID
+    WHERE cs.C_ISDELETED = 0
+      AND cs.C_STATUS_ID = 'No'
+      AND p.PhcDate >= @StartDate AND p.PhcDate < @EndExclusive
+      AND (@RoleTypeId <> 2 OR cs.C_IHO_ID = @UserId)
+      AND (@RoleTypeId <> 3 OR EXISTS (SELECT 1 FROM dbo.SEHD_CASE_ACCESS_PERMISSION cap WHERE cap.CAP_USER_ID = @UserId AND cap.CAP_IS_ACTIVE = 1 AND cap.CAP_ENTITY_ID = cs.CaseID))
+      AND (@RoleTypeId <> 4 OR EXISTS (SELECT 1 FROM dbo.SEHD_CASE_ACCESS_PERMISSION cap WHERE cap.CAP_USER_ID = @UserId AND cap.CAP_IS_ACTIVE = 1 AND cap.CAP_ENTITY_TYPE = 2 AND cap.CAP_ENTITY_ID = cs.C_RESP_DIST_ID))
+      AND (@IhoId IS NULL OR @IhoId <= 0 OR cs.C_IHO_ID = @IhoId)
+    ORDER BY p.PhcDate ASC;
+END
+"
+"dbo","USP_SEHD_Dashboard_UpcomingHearings","
+-------------------------------------------------------------------------------
+-- Card 1: Upcoming Hearings (next 14 days)
+-- Ports: OathDAL.UpcomingHearing()
+-- Also consumed by: ReportController.ReportUpcomingHearing()
+-------------------------------------------------------------------------------
+CREATE   PROCEDURE [dbo].[USP_SEHD_Dashboard_UpcomingHearings]
+    @UserId         INT,
+    @RoleTypeId     INT,
+    @IhoId          INT = NULL,
+    @IsSystemAdmin  BIT = 0
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    DECLARE @StartDate DATE = CAST(GETDATE() AS DATE);
+    DECLARE @EndExclusive DATE = DATEADD(DAY, 15, @StartDate); -- today + 14 days inclusive
+
+    SELECT
+        cs.CaseID                AS CaseId,
+        cs.C_IHO_ID               AS IhoId,
+        cs.C_COMPLIANCE_DATE      AS ComplianceDate,
+        cs.C_CASE_NUMBER          AS CaseNumber,
+        cs.C_LAST_NAME            AS LastName,
+        cs.C_FIRST_NAME           AS FirstName,
+        cs.ParentsCounsel         AS ParentCouncel,
+        cs.ParentsCounselFirm     AS ParentCouncelFirm,
+        cs.C_DOE_ATTORNEY         AS DOE_Attorney,
+        sch.CS_SCHEDULE_DATE      AS Hearing_Date
+    FROM dbo.SEHD_CASE_SCHEDULE sch
+    INNER JOIN dbo.SEHD_CASE cs ON cs.CaseID = sch.CS_CASE_ID
+    WHERE sch.CS_SCHEDULE_TYPE_ID = 10
+      AND (sch.CS_IS_ACTIVE IS NULL OR sch.CS_IS_ACTIVE = 1)
+      AND sch.CS_SCHEDULE_DATE >= @StartDate
+      AND sch.CS_SCHEDULE_DATE < @EndExclusive
+      AND cs.C_ISDELETED = 0
+      AND cs.C_STATUS_ID = 'No'
+      -- Only HearingOfficer is self-filtered here (SuperAdmin bypasses it, same
+      -- as the existing ""!isSystemAdmin && roleTypeId == HearingOfficer"" check).
+      -- Clerk/Supervisor are NOT restricted here - see quirk (1) above.
+      AND (@RoleTypeId <> 2 OR @IsSystemAdmin = 1 OR cs.C_IHO_ID = @UserId)
+      AND (@IhoId IS NULL OR @IhoId <= 0 OR cs.C_IHO_ID = @IhoId)
+    ORDER BY sch.CS_SCHEDULE_DATE ASC;
+END
+"
+"dbo","USP_SEHD_Dashboard_UpcomingResolutionNoPHC","
+-------------------------------------------------------------------------------
+-- Card 4: Upcoming Resolution No PHC
+-- Ports: OathDAL.UpcomingResolutionNoPHC()
+-- Also consumed by: ReportController.ReportUpcomingResolutionNoPHC()
+-------------------------------------------------------------------------------
+CREATE   PROCEDURE [dbo].[USP_SEHD_Dashboard_UpcomingResolutionNoPHC]
+    @UserId         INT,
+    @RoleTypeId     INT,
+    @IhoId          INT = NULL,
+    @IsSystemAdmin  BIT = 0
+AS
+BEGIN
+    SET NOCOUNT ON;
+
+    DECLARE @Today DATE = CAST(GETDATE() AS DATE);
+    DECLARE @EndDate DATE = DATEADD(DAY, 14, @Today);
+
+    ;WITH HearingDates AS (
+        SELECT CS_CASE_ID AS CaseId, MAX(CS_SCHEDULE_DATE) AS HearingDate
+        FROM dbo.SEHD_CASE_SCHEDULE WHERE CS_SCHEDULE_TYPE_ID = 10 AND CS_IS_ACTIVE = 1
+        GROUP BY CS_CASE_ID
+    ),
+    PhcDates AS (
+        SELECT CS_CASE_ID AS CaseId, MAX(CS_SCHEDULE_DATE) AS PhcDate
+        FROM dbo.SEHD_CASE_SCHEDULE WHERE CS_SCHEDULE_TYPE_ID = 9 AND CS_IS_ACTIVE = 1
+        GROUP BY CS_CASE_ID
+    )
+    SELECT
+        cs.CaseID AS CaseId,
+        cs.C_IHO_ID AS IhoId,
+        cs.C_CASE_NUMBER AS CaseNumber,
+        cs.C_RESOLUTION_COMPLIANCE_DATE AS Resolution_Compliance_Date,
+        CASE WHEN cs.C_LAST_NAME IS NULL OR cs.C_LAST_NAME = '' THEN 'NA' ELSE cs.C_LAST_NAME END AS LastName,
+        CASE WHEN cs.C_FIRST_NAME IS NULL OR cs.C_FIRST_NAME = '' THEN 'NA' ELSE cs.C_FIRST_NAME END AS FirstName,
+        cs.C_DOECSE AS DOE_CSE,
+        CASE WHEN cs.ParentsCounsel IS NULL OR cs.ParentsCounsel = '' THEN 'NA' ELSE cs.ParentsCounsel END AS ParentCouncel,
+        CASE WHEN cs.ParentsCounselFirm IS NULL OR cs.ParentsCounselFirm = '' THEN 'NA' ELSE cs.ParentsCounselFirm END AS ParentCouncelFirm,
+        CASE WHEN cs.C_DOE_ATTORNEY IS NULL OR cs.C_DOE_ATTORNEY = '' THEN 'NA' ELSE cs.C_DOE_ATTORNEY END AS DOE_Attorney,
+        p.PhcDate AS PHC_Date,
+        cs.C_COMPLIANCE_DATE AS ComplianceDate,
+        h.HearingDate AS Hearing_Date
+    FROM dbo.SEHD_CASE cs
+    LEFT JOIN HearingDates h ON h.CaseId = cs.CaseID
+    LEFT JOIN PhcDates p ON p.CaseId = cs.CaseID
+    WHERE cs.C_ISDELETED = 0
+      AND cs.C_STATUS_ID = 'No'
+      AND cs.C_RESOLUTION_COMPLIANCE_DATE IS NOT NULL
+      AND cs.C_RESOLUTION_COMPLIANCE_DATE < @EndDate
+      AND p.PhcDate IS NULL
+      AND h.HearingDate IS NULL
+      -- Excludes a case if it has ANY schedule row at all (any type, active or
+      -- not) - matches OathDAL's unfiltered ""scheduledCaseIds"" set. See quirk (4).
+      AND NOT EXISTS (SELECT 1 FROM dbo.SEHD_CASE_SCHEDULE sch2 WHERE sch2.CS_CASE_ID = cs.CaseID)
+      AND (@RoleTypeId <> 2 OR cs.C_IHO_ID = @UserId)
+      AND (@RoleTypeId <> 3 OR EXISTS (SELECT 1 FROM dbo.SEHD_CASE_ACCESS_PERMISSION cap WHERE cap.CAP_USER_ID = @UserId AND cap.CAP_IS_ACTIVE = 1 AND cap.CAP_ENTITY_ID = cs.CaseID))
+      AND (@RoleTypeId <> 4 OR EXISTS (SELECT 1 FROM dbo.SEHD_CASE_ACCESS_PERMISSION cap WHERE cap.CAP_USER_ID = @UserId AND cap.CAP_IS_ACTIVE = 1 AND cap.CAP_ENTITY_TYPE = 2 AND cap.CAP_ENTITY_ID = cs.C_RESP_DIST_ID))
+      AND (@IhoId IS NULL OR @IhoId <= 0 OR cs.C_IHO_ID = @IhoId)
+    ORDER BY cs.C_RESOLUTION_COMPLIANCE_DATE ASC;
+END
+"
+"dbo","usp_sehd_fld_data"," 
+ -- EXEC usp_sehd_fld_data @OnlyGetCount = 1
+ CREATE   PROC [dbo].[usp_sehd_fld_data]
+ (@OnlyGetCount bit = 0)
+ as
+ begin
+
+	SELECT [CaseID]
+		  ,[Compliance Date]
+		  ,[Last Name]
+		  ,[First Name]
+		  ,[Case Closed?]
+		  ,[Omnibus?]
+		  ,[Hearing Date]
+		  ,[Parent's Counsel]
+		  ,[Parent's Counsel Firm]
+		  ,[Parent's Counsel Email]
+		  ,[PHC Date]
+		  into #temp1
+		FROM [dbo].[SEHD_CASE] WITH (NOLOCK) 
+		GROUP BY  [CaseID] ,[Compliance Date] ,[Last Name] ,[First Name] ,[Case Closed?] ,[Omnibus?] ,[Hearing Date] ,[Parent's Counsel] ,[Parent's Counsel Firm] ,[Parent's Counsel Email] ,[PHC Date]
+		HAVING [Case Closed?] is null 
+		ORDER BY [Compliance Date]
+
+		SELECT [CaseID]
+		  ,[Compliance Date]
+		  ,[Last Name]
+		  ,[First Name]
+		  ,[Case Closed?]
+		  ,[Omnibus?]
+		  ,[Hearing Date]
+		  ,[Parent's Counsel]
+		  ,[Parent's Counsel Firm]
+		  ,[DOE Attorney]
+		  ,[Parent's Counsel Email]
+		  ,[PHC Date] 
+		  into #temp2
+			FROM [dbo].[SEHD_CASE] WITH (NOLOCK) 
+			GROUP BY  [CaseID] ,[Compliance Date] ,[Last Name] ,[First Name] ,[Case Closed?] ,[Omnibus?] ,[Hearing Date] ,[Parent's Counsel] ,[Parent's Counsel Firm] ,[DOE Attorney],[Parent's Counsel Email] ,[PHC Date]
+			HAVING ((([Compliance Date]) Between getDate()-300 And getDate()+14) AND (([Case Closed?]) Is Null ))--And ([Case Closed?]) Is Null))
+			ORDER BY [Compliance Date]
+
+		SELECT [Compliance Date],
+		[CaseID],
+		[Last Name],
+		[Hearing Date],
+		[Record Close Date],
+		[FOFD Date],
+		[Case Closed?],
+		[Parent's Counsel Firm]
+		into #temp3
+		FROM [dbo].[SEHD_CASE] WITH (NOLOCK) 
+		WHERE [Hearing Date] <= GETDate() AND [Case Closed?] Is Null
+		ORDER BY [Compliance Date]
+
+		SELECT [Withdrawal Date],
+		[FOFD Date],
+		[Omnibus?],
+		[Amended?]
+		into #temp4
+		FROM [dbo].[SEHD_CASE] WITH (NOLOCK) 
+
+		SELECT [Compliance Date],
+		[Resolution Compliance Date]
+		[CaseID],
+		[Last Name],
+		[First Name],
+		[Parent's Counsel Firm],
+		[DOE CSE],
+		[DOE Attorney],
+		[Issues],
+		[Issue]
+		into #temp5
+		FROM [dbo].[SEHD_CASE] WITH (NOLOCK) 
+		WHERE [Tasks to Complete] Is not Null
+
+		SELECT [Compliance Date],
+		[CaseID],
+		[Last Name],
+		[Parent's Counsel],
+		[Parent's Counsel Firm],
+		[DOE Attorney],
+		[Hearing Date]
+		into #temp6
+		FROM [dbo].[SEHD_CASE] WITH (NOLOCK) 
+		WHERE [Hearing Date] BETWEEN GETDATE() AND GETDATE()+14  AND  [Case Closed?] Is not Null
+		ORDER BY [Hearing Date]
+
+		SELECT 
+		[CaseID],
+		[Compliance Date],
+		[Last Name],
+		[Parent's Counsel],
+		[PHC Date]
+		into #temp7
+		FROM [dbo].[SEHD_CASE] WITH (NOLOCK) 
+		WHERE [PHC Date] BETWEEN GETDATE() AND GETDATE()+7 
+		ORDER BY [PHC Date]
+
+		SELECT 
+		[Resolution Compliance Date],
+		[CaseID],
+		[Last Name],
+		[DOE CSE],
+		[Parent's Counsel],
+		[Parent's Counsel Firm],
+		[DOE Attorney],
+		[PHC Date],
+		[Compliance Date],
+		[Hearing Date]
+		into #temp8
+		FROM [dbo].[SEHD_CASE] WITH (NOLOCK) 
+		WHERE ((([Resolution Compliance Date]) < GETDATE()+14) AND (([PHC Date] )IS NULL) AND (([Hearing Date]) IS NULL) AND (([Case Closed?]) IS NULL))
+		ORDER BY [Resolution Compliance Date]
+	
+	if(@OnlyGetCount =1)
+	begin
+		select count(1) as 'Total Compliance' from #temp1
+		select count(1) as 'Total Compliance Overdue 14 days' from #temp2
+		select count(1) as 'Total Decision Due' from #temp3
+		select count(1) as 'Total Omnibus' from #temp4
+		select count(1) as 'Total Tasks' from #temp5
+		select count(1) as 'Total Upcoming Hearing Plus 14 days' from #temp6
+		select count(1) as 'Total Upcoming PHC' from #temp7
+		select count(1) as 'Total Upcoming Resolution NO PHC' from #temp8
+	end
+	else
+	begin
+		select * from #temp1
+		select * from #temp2
+		select * from #temp3
+		select * from #temp4
+		select * from #temp5
+		select * from #temp6
+		select * from #temp7
+		select * from #temp8
+	end
+	
+
+		drop table #temp1
+		drop table #temp2
+		drop table #temp3
+		drop table #temp4
+		drop table #temp5
+		drop table #temp6
+		drop table #temp7
+		drop table #temp8
+ end
+"
